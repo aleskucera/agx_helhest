@@ -1,0 +1,630 @@
+"""Helhest Junior, modelled in AGX Dynamics and drivable from the keyboard.
+
+There is no URDF for Junior. The source of truth is `HelhestJuniorConfig` in
+ostrich's `examples/helhest_junior/common.py`, described at length in that
+directory's `robot_parameters.md`. The numbers below are transcribed from it,
+and `check_against_spec()` re-derives the published totals from them so a bad
+edit fails loudly rather than quietly simulating a different robot.
+
+Junior is a three-wheeled skid-steer: two wheels on a front axle and one on the
+centre line at the back, each with its own motor, no steering rack anywhere.
+Turning is pure scrub. 106.2 kg on a 0.73 x 0.75 m wheel triangle.
+
+Provenance matters here, and robot_parameters.md is careful about it:
+
+  * Geometry and masses are measured on the real robot.
+  * Inertia tensors are an assumption - uniform density. This model reproduces
+    that assumption exactly by giving each shape a density of mass/volume and
+    letting AGX derive the tensor, which is the same idealization.
+  * Friction and motor gains are calibration knobs, not measurements. The
+    values here are the file defaults; the sim-to-real experiments override
+    them (see experiments/1_sim_to_real_box/README.md).
+
+Run it:
+
+    ./run.sh helhest_junior                # viewer, arrow keys
+    ./run.sh helhest_junior --headless     # scripted, prints odometry
+    ./run.sh helhest_junior --headless --duration 40
+
+        Up / Down     forward / reverse
+        Left / Right  turn
+        Home          reset to start
+
+Ground is rigid. agxTerrain (deformable soil) is the natural next step.
+"""
+
+import math
+import sys
+
+import agx
+import agxCollide
+import agxSDK
+import agxUtil
+import agxIO
+import agxOSG
+import agxPython
+
+TIME_STEP = 1.0 / 100.0
+
+
+# ============================================================================
+# The robot specification
+# ============================================================================
+class JuniorSpec:
+    """Transcribed from HelhestJuniorConfig. X forward, Y left, Z up, with the
+    origin on the front-wheel axle at axle height."""
+
+    # -- wheels (measured) --
+    WHEEL_RADIUS = 0.35
+    WHEEL_WIDTH = 0.10
+    WHEEL_MASS = 5.5
+    LEFT_WHEEL_POS = agx.Vec3(0.0, 0.365, 0.0)
+    RIGHT_WHEEL_POS = agx.Vec3(0.0, -0.365, 0.0)
+    REAR_WHEEL_POS = agx.Vec3(-0.75, 0.0, 0.0)
+
+    # -- chassis: two boxes rigidly fixed together --
+    # name: (centre, size [x, y, z], mass). The 0.48 side runs front-to-back.
+    CHASSIS_BOXES = {
+        "front_box": (agx.Vec3(-0.13, 0.0, 0.0), (0.48, 0.56, 0.20), 78.8375),
+        "rear_box": (agx.Vec3(-0.61, 0.0, 0.0), (0.48, 0.24, 0.20), 10.8625),
+    }
+
+    # -- friction: file defaults, fine-tuned knobs rather than measurements --
+    FRONT_WHEEL_FRICTION = 0.7
+    REAR_WHEEL_FRICTION = 0.4
+    ROLLING_FRICTION = 0.7
+
+    # -- published totals, re-derived by check_against_spec() --
+    TOTAL_MASS = 106.2
+    CHASSIS_MASS = 89.7
+    TRACK = 0.73
+    WHEELBASE = 0.75
+    ROBOT_COM_X = -0.198
+
+    @classmethod
+    def check_against_spec(cls):
+        """Re-derive robot_parameters.md's headline numbers. Returns problems."""
+        problems = []
+
+        def near(label, got, want, tol):
+            if abs(got - want) > tol:
+                problems.append("%s: got %.4f, spec says %.4f" % (label, got, want))
+
+        chassis = sum(m for _, _, m in cls.CHASSIS_BOXES.values())
+        near("chassis mass", chassis, cls.CHASSIS_MASS, 1e-3)
+        near("total mass", chassis + 3 * cls.WHEEL_MASS, cls.TOTAL_MASS, 1e-3)
+        near("track", cls.LEFT_WHEEL_POS.y() - cls.RIGHT_WHEEL_POS.y(), cls.TRACK, 1e-6)
+        near("wheelbase", -cls.REAR_WHEEL_POS.x(), cls.WHEELBASE, 1e-6)
+
+        total = chassis + 3 * cls.WHEEL_MASS
+        moment = sum(pos.x() * m for pos, _, m in cls.CHASSIS_BOXES.values())
+        moment += cls.WHEEL_MASS * cls.REAR_WHEEL_POS.x()  # front wheels at x=0
+        near("robot CoM x", moment / total, cls.ROBOT_COM_X, 1e-3)
+        return problems
+
+
+START_POS = agx.Vec3(-8.0, 0.0, JuniorSpec.WHEEL_RADIUS)
+
+TOP_SPEED = 2.0           # m/s at full throttle
+STEER_SPEED = 0.40        # m/s of differential at full steer
+MAX_WHEEL_TORQUE = 250.0  # Nm per wheel - 106 kg needs more than the big helhest
+BRAKE_TORQUE = 400.0
+SPIN_UP = 3.0             # command slew rate, units/s
+
+# robot_parameters.md notes Junior has been tested climbing a 16 cm box, so the
+# course includes one to drive the same test in sim.
+STEP_TEST_HEIGHT = 0.16
+
+
+# ============================================================================
+# The robot
+# ============================================================================
+class HelhestJunior:
+    """Chassis of two fixed boxes, plus three hinged, motorised wheels.
+
+    Every shape is given a density of mass/volume rather than an explicit mass,
+    so AGX derives the inertia tensors as uniform-density solids. That is
+    deliberately the same idealization robot_parameters.md documents.
+    """
+
+    def __init__(self, sim, root=None, position=START_POS):
+        problems = JuniorSpec.check_against_spec()
+        if problems:
+            raise SystemExit("JuniorSpec disagrees with robot_parameters.md:\n  "
+                             + "\n  ".join(problems))
+
+        self.start_position = agx.Vec3(position)
+
+        # --- chassis ---
+        self.chassis = agx.RigidBody("chassis")
+        for name, (centre, size, mass) in JuniorSpec.CHASSIS_BOXES.items():
+            volume = size[0] * size[1] * size[2]
+            material = agx.Material(name)
+            material.getBulkMaterial().setDensity(mass / volume)
+
+            geom = agxCollide.Geometry(agxCollide.Box(
+                agx.Vec3(size[0] * 0.5, size[1] * 0.5, size[2] * 0.5)))
+            geom.setName(name)
+            geom.setMaterial(material)
+            geom.setLocalPosition(centre)
+            self.chassis.add(geom)
+
+        self.chassis.setPosition(self.start_position)
+        sim.add(self.chassis)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(self.chassis, root),
+                                   agx.Vec4f(0.85, 0.35, 0.15, 1))
+
+        # --- wheels ---
+        # The front and rear wheels carry different friction, so they need
+        # separate materials even though they are geometrically identical.
+        wheel_volume = math.pi * JuniorSpec.WHEEL_RADIUS ** 2 * JuniorSpec.WHEEL_WIDTH
+        wheel_density = JuniorSpec.WHEEL_MASS / wheel_volume
+
+        self.front_material = agx.Material("front_wheel")
+        self.front_material.getBulkMaterial().setDensity(wheel_density)
+        self.rear_material = agx.Material("rear_wheel")
+        self.rear_material.getBulkMaterial().setDensity(wheel_density)
+
+        layout = (
+            ("left_wheel", JuniorSpec.LEFT_WHEEL_POS, self.front_material),
+            ("right_wheel", JuniorSpec.RIGHT_WHEEL_POS, self.front_material),
+            ("rear_wheel", JuniorSpec.REAR_WHEEL_POS, self.rear_material),
+        )
+
+        self.wheels = {}
+        self.motors = {}
+        for name, offset, material in layout:
+            wheel = agx.RigidBody(name)
+            # agxCollide.Cylinder's axis is Y, already the wheel axis.
+            geom = agxCollide.Geometry(agxCollide.Cylinder(
+                JuniorSpec.WHEEL_RADIUS, JuniorSpec.WHEEL_WIDTH))
+            geom.setName(name)
+            geom.setMaterial(material)
+            wheel.add(geom)
+            wheel.setPosition(self.start_position + offset)
+            sim.add(wheel)
+            agxUtil.setEnableCollisions(wheel, self.chassis, False)
+            if root is not None:
+                agxOSG.setDiffuseColor(agxOSG.createVisual(wheel, root),
+                                       agx.Vec4f(0.14, 0.14, 0.16, 1))
+
+            frame = agx.HingeFrame()
+            frame.setCenter(self.start_position + offset)
+            frame.setAxis(agx.Vec3(0, 1, 0))
+            hinge = agx.Hinge(frame, self.chassis, wheel)
+            hinge.setName(name + "_j")
+            hinge.getMotor1D().setEnable(True)
+            hinge.getMotor1D().setSpeed(0.0)
+            hinge.getMotor1D().setForceRange(-MAX_WHEEL_TORQUE, MAX_WHEEL_TORQUE)
+            hinge.setEnableComputeForces(True)
+            sim.add(hinge)
+
+            self.wheels[name] = wheel
+            self.motors[name] = hinge
+
+        self.throttle_cmd = 0.0
+        self.steer_cmd = 0.0
+        self.throttle = 0.0
+        self.steer = 0.0
+        self.braking = False
+
+    # -- description -------------------------------------------------------
+    def total_mass(self):
+        return (self.chassis.getMassProperties().getMass()
+                + sum(w.getMassProperties().getMass() for w in self.wheels.values()))
+
+    def com_x(self):
+        """Whole-robot centre of mass along X, in the chassis frame."""
+        total = 0.0
+        moment = 0.0
+        for body in [self.chassis] + list(self.wheels.values()):
+            mass = body.getMassProperties().getMass()
+            # getCmPosition is world; take it relative to the chassis origin.
+            offset = body.getCmPosition() - self.chassis.getPosition()
+            total += mass
+            moment += mass * offset.x()
+        return moment / total
+
+    # -- commands ----------------------------------------------------------
+    def command(self, throttle, steer):
+        self.throttle_cmd = max(-1.0, min(1.0, throttle))
+        self.steer_cmd = max(-1.0, min(1.0, steer))
+        self.braking = False
+
+    def brake(self):
+        self.throttle_cmd = 0.0
+        self.steer_cmd = 0.0
+        self.braking = True
+
+    def reset(self):
+        self.command(0.0, 0.0)
+        self.throttle = 0.0
+        self.steer = 0.0
+        self._place(self.chassis, self.start_position)
+        for name, offset, _ in (
+            ("left_wheel", JuniorSpec.LEFT_WHEEL_POS, None),
+            ("right_wheel", JuniorSpec.RIGHT_WHEEL_POS, None),
+            ("rear_wheel", JuniorSpec.REAR_WHEEL_POS, None),
+        ):
+            self._place(self.wheels[name], self.start_position + offset)
+
+    @staticmethod
+    def _place(body, position):
+        transform = agx.AffineMatrix4x4()
+        transform.setTranslate(position)
+        body.setTransform(transform)
+        body.setVelocity(agx.Vec3())
+        body.setAngularVelocity(agx.Vec3())
+
+    def update(self, dt):
+        step = SPIN_UP * dt
+        self.throttle += max(-step, min(step, self.throttle_cmd - self.throttle))
+        self.steer += max(-step, min(step, self.steer_cmd - self.steer))
+
+        if self.braking:
+            self.throttle = 0.0
+            self.steer = 0.0
+
+        torque = BRAKE_TORQUE if self.braking else MAX_WHEEL_TORQUE
+        v = self.throttle * TOP_SPEED
+        w = self.steer * STEER_SPEED
+        r = JuniorSpec.WHEEL_RADIUS
+
+        # Motor1D drives body2 relative to body1 and the wheel is body2, so
+        # negate to make positive throttle mean forwards.
+        speeds = {
+            "left_wheel": -(v - w) / r,
+            "right_wheel": -(v + w) / r,
+            "rear_wheel": -v / r,  # centre line, no differential
+        }
+        for name, hinge in self.motors.items():
+            hinge.getMotor1D().setSpeed(speeds[name])
+            hinge.getMotor1D().setForceRange(-torque, torque)
+
+    # -- state -------------------------------------------------------------
+    def heading(self):
+        fwd = self.chassis.getFrame().transformVectorToWorld(agx.Vec3(1, 0, 0))
+        return math.degrees(math.atan2(fwd.y(), fwd.x()))
+
+    def speed(self):
+        fwd = self.chassis.getFrame().transformVectorToWorld(agx.Vec3(1, 0, 0))
+        v = self.chassis.getVelocity()
+        return v.x() * fwd.x() + v.y() * fwd.y()
+
+    def wheel_torque(self):
+        return sum(abs(h.getMotor1D().getCurrentForce()) for h in self.motors.values())
+
+
+# ============================================================================
+# Input
+# ============================================================================
+class JuniorInput(agxSDK.GuiEventListener):
+    """Arrow keys only -- agxViewer owns most letter keys (w is wireframe)."""
+
+    _G = agxSDK.GuiEventListener
+    DRIVE_KEYS = {
+        _G.KEY_Up: "fwd", _G.KEY_KP_Up: "fwd",
+        _G.KEY_Down: "rev", _G.KEY_KP_Down: "rev",
+        _G.KEY_Left: "left", _G.KEY_KP_Left: "left",
+        _G.KEY_Right: "right", _G.KEY_KP_Right: "right",
+    }
+    RESET_KEY = _G.KEY_Home
+
+    def __init__(self, robot):
+        super().__init__(agxSDK.GuiEventListener.KEYBOARD)
+        self.robot = robot
+        self.held = set()
+
+    def keyboard(self, key, x, y, alt, keydown):
+        if key == self.RESET_KEY:
+            if keydown:
+                self.held.clear()
+                self.robot.reset()
+            return True
+
+        action = self.DRIVE_KEYS.get(key)
+        if action is None:
+            return False  # not ours - let the viewer have it
+
+        if keydown:
+            self.held.add(action)
+        else:
+            self.held.discard(action)
+
+        if not self.held:
+            self.robot.brake()
+        else:
+            self.robot.command(float(("fwd" in self.held) - ("rev" in self.held)),
+                               float(("left" in self.held) - ("right" in self.held)))
+        return True
+
+
+class Autopilot(agxSDK.StepEventListener):
+    """Drives the bump line, including the 16 cm step, then a lap."""
+
+    SCHEDULE = [
+        (9.0, 1.0, 0.0, "bump line"),
+        (10.6, 1.0, 1.0, "turn left"),
+        (14.0, 1.0, 0.0, "straight"),
+        (15.6, 1.0, 1.0, "turn left"),
+        (19.0, 1.0, 0.0, "straight"),
+        (23.0, 0.0, 1.0, "spin in place"),
+        (26.0, -1.0, 0.0, "reverse"),
+        (28.0, 0.0, 0.0, "brake"),
+    ]
+
+    def __init__(self, robot):
+        super().__init__(agxSDK.StepEventListener.PRE_STEP)
+        self.robot = robot
+        self.label = ""
+
+    def pre(self, time):
+        for until, throttle, steer, label in self.SCHEDULE:
+            if time < until:
+                self.robot.command(throttle, steer)
+                self.label = label
+                return
+        self.robot.brake()
+        self.label = "brake"
+
+
+class Driver(agxSDK.StepEventListener):
+    """Pushes slew-limited commands into the motors, and draws the HUD."""
+
+    def __init__(self, robot, app=None):
+        super().__init__(agxSDK.StepEventListener.PRE_STEP)
+        self.robot = robot
+        self.app = app
+
+    def pre(self, time):
+        self.robot.update(self.getSimulation().getTimeStep())
+
+        if self.app is not None:
+            r = self.robot
+            p = r.chassis.getPosition()
+            d = self.app.getSceneDecorator()
+            d.setText(0, "Helhest Junior   Arrows drive, release to brake   Home resets")
+            d.setText(1, "throttle %+0.2f   steer %+0.2f%s"
+                      % (r.throttle, r.steer, "   [BRAKE]" if r.braking else ""))
+            d.setText(2, "pos [%6.2f %6.2f]   heading %+7.1f deg   speed %+5.2f m/s"
+                      % (p.x(), p.y(), r.heading(), r.speed()))
+            d.setText(3, "total wheel torque %6.1f Nm" % r.wheel_torque())
+
+
+# ============================================================================
+# Course
+# ============================================================================
+def build_ground(sim, root=None, extent=32.0):
+    ground_mat = agx.Material("ground")
+
+    ground = agxCollide.Geometry(agxCollide.Box(agx.Vec3(extent, extent, 0.1)))
+    ground.setName("ground")
+    ground.setPosition(0, 0, -0.1)
+    ground.setMaterial(ground_mat)
+    sim.add(ground)
+    if root is not None:
+        agxOSG.setDiffuseColor(agxOSG.createVisual(ground, root), agx.Vec4f(0.32, 0.34, 0.30, 1))
+
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        half = agx.Vec3(0.2, extent, 0.5) if dx else agx.Vec3(extent, 0.2, 0.5)
+        kerb = agxCollide.Geometry(agxCollide.Box(half))
+        kerb.setName("kerb")
+        kerb.setMaterial(ground_mat)
+        kerb.setPosition(dx * extent, dy * extent, 0.5)
+        sim.add(kerb)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(kerb, root), agx.Vec4f(0.40, 0.40, 0.42, 1))
+
+    return ground_mat
+
+
+def build_obstacles(sim, ground_mat, root=None):
+    """Bumps to climb, pillars to weave, slabs and loose rocks.
+
+    Sizes are set against Junior's own geometry: 0.35 m wheels, and 0.25 m of
+    belly clearance under the chassis boxes. The step line ends with the 16 cm
+    box robot_parameters.md says the real robot has climbed.
+    """
+    rock_mat = agx.Material("rock")
+    rock_mat.getBulkMaterial().setDensity(400.0)
+
+    def static_box(half, pos, name, colour, rotation=None):
+        geom = agxCollide.Geometry(agxCollide.Box(half))
+        geom.setName(name)
+        geom.setMaterial(ground_mat)
+        geom.setPosition(pos)
+        if rotation is not None:
+            geom.setRotation(rotation)
+        sim.add(geom)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(geom, root), colour)
+        return geom
+
+    # Step line across the opening run, ending with the documented 16 cm test.
+    for x, height in ((-3.5, 0.06), (-0.5, 0.11), (2.5, STEP_TEST_HEIGHT)):
+        colour = (agx.Vec4f(0.85, 0.45, 0.15, 1) if height == STEP_TEST_HEIGHT
+                  else agx.Vec4f(0.78, 0.58, 0.25, 1))
+        static_box(agx.Vec3(0.35, 4.0, height * 0.5),
+                   agx.Vec3(x, 0.0, height * 0.5), "step", colour)
+
+    # Slalom pillars. agxCollide.Cylinder is Y-axis, so stand them upright.
+    upright = agx.Quat(math.pi * 0.5, agx.Vec3(1, 0, 0))
+    for i in range(6):
+        pillar = agxCollide.Geometry(agxCollide.Cylinder(0.25, 1.4))
+        pillar.setName("pillar")
+        pillar.setMaterial(ground_mat)
+        pillar.setPosition(7.0 + i * 2.5, 1.8 if i % 2 == 0 else -1.8, 0.7)
+        pillar.setRotation(upright)
+        sim.add(pillar)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(pillar, root),
+                                   agx.Vec4f(0.20, 0.45, 0.70, 1))
+
+    # A ramp, climbable from the +X side, low lip resting on the ground.
+    tilt = 0.18
+    static_box(agx.Vec3(2.5, 2.0, 0.10),
+               agx.Vec3(6.0, -9.0, 2.5 * math.sin(tilt) + 0.10),
+               "ramp", agx.Vec4f(0.45, 0.48, 0.52, 1),
+               agx.Quat(tilt, agx.Vec3(0, 1, 0)))
+
+    # Tilted slabs half-buried in the ground - broken, uneven going.
+    for x, y, deg in ((-9.0, -7.0, 55), (-6.5, -8.5, 40),
+                      (-11.0, -9.5, 65), (-8.0, -11.5, 35)):
+        static_box(agx.Vec3(1.0, 1.0, 1.6), agx.Vec3(x, y, 0.15),
+                   "slab", agx.Vec4f(0.38, 0.36, 0.34, 1),
+                   agx.Quat(agx.degreesToRadians(deg), agx.Vec3(0, 1, 0)))
+
+    # Loose rocks, light enough for a 106 kg robot to shove aside.
+    rocks = []
+    for i in range(9):
+        rock = agx.RigidBody("rock_%d" % i)
+        geom = agxCollide.Geometry(agxCollide.Box(agx.Vec3(0.16, 0.16, 0.16)))
+        geom.setName("rock")
+        geom.setMaterial(rock_mat)
+        rock.add(geom)
+        rock.setPosition(-4.0 + (i % 3) * 0.9, 7.0 + (i // 3) * 0.9, 0.16)
+        sim.add(rock)
+        rocks.append(rock)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(rock, root),
+                                   agx.Vec4f(0.72, 0.68, 0.55, 1))
+
+    cm = sim.getMaterialManager().getOrCreateContactMaterial(rock_mat, ground_mat)
+    cm.setFrictionCoefficient(0.50)
+    cm.setRestitution(0.0)
+
+    return {"rock_material": rock_mat, "rocks": rocks}
+
+
+def build_scene(sim, root=None, app=None, autopilot=False):
+    sim.setTimeStep(TIME_STEP)
+    sim.setUniformGravity(agx.Vec3(0, 0, -9.81))
+
+    ground_mat = build_ground(sim, root)
+    build_obstacles(sim, ground_mat, root)
+    robot = HelhestJunior(sim, root)
+
+    # Front and rear wheels grip differently - a Junior-specific detail, and a
+    # tuned one. These are the file defaults; the experiments override them.
+    mm = sim.getMaterialManager()
+    for material, friction in ((robot.front_material, JuniorSpec.FRONT_WHEEL_FRICTION),
+                               (robot.rear_material, JuniorSpec.REAR_WHEEL_FRICTION)):
+        cm = mm.getOrCreateContactMaterial(material, ground_mat)
+        cm.setFrictionCoefficient(friction)
+        cm.setRollingResistanceCoefficient(JuniorSpec.ROLLING_FRICTION)
+        cm.setRestitution(0.0)
+        cm.setYoungsModulus(1e9)
+
+    pilot = None
+    if autopilot:
+        pilot = Autopilot(robot)
+        sim.add(pilot)
+
+    sim.add(Driver(robot, app))
+    if app is not None:
+        sim.add(JuniorInput(robot))
+
+    return {"robot": robot, "autopilot": pilot}
+
+
+# ============================================================================
+# Headless entry point
+# ============================================================================
+def run_headless(duration):
+    sim = agxSDK.Simulation()
+    h = build_scene(sim, autopilot=True)
+    robot, pilot = h["robot"], h["autopilot"]
+
+    print("Helhest Junior - headless autopilot")
+    print("  source       HelhestJuniorConfig (ostrich examples/helhest_junior)")
+    print("  total mass   %.2f kg   (spec %.1f)" % (robot.total_mass(), JuniorSpec.TOTAL_MASS))
+    print("  chassis      %.2f kg   (spec %.1f)"
+          % (robot.chassis.getMassProperties().getMass(), JuniorSpec.CHASSIS_MASS))
+    print("  robot CoM x  %+.4f m   (spec %+.3f)" % (robot.com_x(), JuniorSpec.ROBOT_COM_X))
+    print("  wheels       r=%.2f m  %.1f kg each   track %.2f  wheelbase %.2f"
+          % (JuniorSpec.WHEEL_RADIUS, JuniorSpec.WHEEL_MASS,
+             JuniorSpec.TRACK, JuniorSpec.WHEELBASE))
+    print("  drive        top speed %.1f m/s   max torque %.0f Nm/wheel"
+          % (TOP_SPEED, MAX_WHEEL_TORQUE))
+    print()
+    print("    time   manoeuvre        x       y       z   heading    speed   torque")
+    print("    " + "-" * 70)
+
+    next_print = 0.0
+    path = 0.0
+    prev = agx.Vec3(robot.chassis.getPosition())
+    cleared_step = False
+
+    while sim.getTimeStamp() < duration:
+        sim.stepForward()
+        p = robot.chassis.getPosition()
+        path += math.hypot(p.x() - prev.x(), p.y() - prev.y())
+        prev = agx.Vec3(p)
+
+        # The 16 cm step sits at x = 2.5; count it cleared once past it.
+        if not cleared_step and p.x() > 3.2:
+            cleared_step = True
+            step_time = sim.getTimeStamp()
+
+        t = sim.getTimeStamp()
+        if t >= next_print:
+            next_print += 2.0
+            print("  %6.2f   %-14s %6.2f  %6.2f  %6.3f  %+7.1f   %+6.2f   %6.1f"
+                  % (t, pilot.label, p.x(), p.y(), p.z(), robot.heading(),
+                     robot.speed(), robot.wheel_torque()))
+
+    p = robot.chassis.getPosition()
+    nominal = JuniorSpec.WHEEL_RADIUS
+    print()
+    print("Summary")
+    print("  final position       [%.2f, %.2f, %.3f]" % (p.x(), p.y(), p.z()))
+    print("  final heading        %+.1f deg" % robot.heading())
+    print("  distance travelled   %.2f m" % path)
+    print("  %.0f cm step         %s" % (STEP_TEST_HEIGHT * 100,
+          "cleared at %.2f s" % step_time if cleared_step else "NOT cleared"))
+    print("  ride height          %.3f m (nominal %.3f)" % (p.z(), nominal))
+    print("  still upright        %s"
+          % ("yes" if abs(p.z() - nominal) < 0.10 else "NO - tipped or sank"))
+
+
+# ============================================================================
+# Graphics entry points
+# ============================================================================
+def buildScene():
+    ctx = agxPython.getContext()
+    sim = ctx.environment.getSimulation()
+    app = ctx.environment.getApplication()
+    root = ctx.environment.getSceneRoot()
+
+    h = build_scene(sim, root, app, autopilot=False)
+
+    node = agxOSG.findGeometryNode(h["robot"].chassis.getGeometries()[0], root)
+    app.setOrbitCamera(node, agx.Vec3(-7.0, -7.0, 4.0), agx.Vec3())
+    app.setEnableDebugRenderer(False)
+
+    # Start stepping straight away, rather than waiting for the viewer's 'e'.
+    app.setAutoStepping(True)
+
+
+def main(args):
+    app = agxOSG.ExampleApplication()
+    parser = agxIO.ArgumentParser([sys.executable] + args)
+    app.addScene(parser.getArgumentName(1), "buildScene", ord("1"), True)
+    if app.init(parser):
+        app.run()
+    else:
+        print("Failed to initialize ExampleApplication (no display?). Try --headless")
+
+
+if agxPython.getContext() is None:
+    init = agx.AutoInit()
+
+    argv = sys.argv[1:]
+    if "--headless" in argv:
+        duration = 30.0
+        if "--duration" in argv:
+            duration = float(argv[argv.index("--duration") + 1])
+        run_headless(duration)
+    else:
+        main(sys.argv)

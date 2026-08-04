@@ -11,9 +11,9 @@ testable without a display — it is how each scene below was verified.
 ## Running
 
 ```sh
-./run.sh                           # list the demos
-./run.sh helhest_drive             # viewer
-./run.sh helhest_drive --headless  # scripted, prints odometry
+./run.sh                            # list the demos
+./run.sh helhest_junior             # viewer
+./run.sh helhest_junior --headless  # scripted, prints odometry
 ./run.sh agx_structure_demo --headless --duration 40
 ```
 
@@ -32,51 +32,61 @@ python3 demos/rover_drive.agxPy --headless
 
 ## Demos
 
-### `helhest_drive.agxPy`
+### `helhest_junior.agxPy`
 
-The real robot, loaded straight from `helhest.urdf` via `agxModel.UrdfReader` —
-no hand-built approximation. Link masses, inertia tensors and joint frames come
-from `helhest_description`, so the twin tracks the robot if the xacro is
-regenerated. Same arrow-key controls as `rover_drive` below.
+**Helhest Junior** — the robot the sim-to-real work actually uses. Three-wheeled
+skid-steer, 106.2 kg, two front wheels on a common axle and one on the centre
+line at the back. No steering rack anywhere, so turning is pure scrub.
 
 ```sh
-./run.sh helhest_drive --headless
-./run.sh helhest_drive --urdf /path/to/other.urdf     # or $HELHEST_URDF
+./run.sh helhest_junior             # viewer, arrow keys
+./run.sh helhest_junior --headless
 ```
 
-The URDF is read from `~/projects/ostrich/examples/assets/helhest.urdf` by
-default. It is deliberately *not* copied into this repo — the description
-package is the source of truth, and a copy would drift.
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` | forward / reverse |
+| `←` / `→` | turn left / right |
+| *(release all)* | brake |
+| `Home` | reset to start |
 
-What the URDF says, confirmed on load: 13 links, 66.0 kg total, wheels 0.36 m in
-radius, track 0.72 m, rear wheel 0.697 m behind the axle.
+There is **no URDF for Junior**. The source of truth is `HelhestJuniorConfig` in
+ostrich's `examples/helhest_junior/common.py`, documented in that directory's
+`robot_parameters.md`. Those numbers are transcribed into `JuniorSpec` here, and
+`check_against_spec()` re-derives the published totals from them at startup — so
+a bad edit aborts instead of quietly simulating a different robot.
 
-helhest has **three driven wheels, not four** — left, right, and one at the back
-on the centre line, all `continuous` about Y, all with velocity command
-interfaces in `ros2_control`. There is no steering joint anywhere, so turning is
-pure skid and the rear wheel scrubs sideways through every turn. The rear wheel
-gets no differential:
+`robot_parameters.md` is careful about provenance, and this model follows it:
 
-```python
-left  = (throttle * TOP_SPEED - steer * STEER_SPEED) / WHEEL_RADIUS
-right = (throttle * TOP_SPEED + steer * STEER_SPEED) / WHEEL_RADIUS
-rear  = (throttle * TOP_SPEED) / WHEEL_RADIUS
+| | |
+| --- | --- |
+| Geometry, masses | 📏 measured on the real robot — trusted |
+| Inertia tensors | 🧮 assumed, uniform density |
+| Friction, motor gains | 🎛️ calibration knobs, not measurements |
+
+The inertia assumption is reproduced exactly rather than approximated: each
+shape gets a density of `mass / volume` and AGX derives the tensor, which is the
+same uniform-density idealization the document describes. The friction values
+here are the *file defaults* — the sim-to-real experiments override them (see
+`experiments/1_sim_to_real_box/README.md`). Front and rear wheels carry
+different friction (0.7 / 0.4), so they need separate materials despite being
+geometrically identical.
+
+The headless run re-derives the spec numbers and prints them:
+
+```
+  total mass   106.20 kg   (spec 106.2)
+  chassis       89.70 kg   (spec 89.7)
+  robot CoM x  -0.1977 m   (spec -0.198)
+  wheels       r=0.35 m  5.5 kg each   track 0.73  wheelbase 0.75
 ```
 
-Two things worth knowing if you extend this:
-
-- **No sign flip on the motor speeds**, unlike `rover_drive`. `UrdfReader`
-  orders the hinge's two bodies opposite to a hand-built
-  `agx.Hinge(frame, parent, child)`, so positive motor speed already drives
-  forwards. Both signs were established from the headless trace, not assumed.
-- **`Assembly.setPosition()` does not reposition links already in the
-  simulation.** It moves the assembly frame only. `reset()` therefore captures
-  each link's pose relative to `base_link` at load and restores from that, so
-  no joint is left violated.
-
-`--headless` drives a lap and prints odometry. Ride height is the useful check:
-it holds 0.360 m, exactly the nominal wheel radius, so the robot is neither
-sinking nor bouncing.
+**The course includes a 16 cm step**, because `robot_parameters.md` records that
+the real Junior has been tested climbing a 16 cm box. The sim clears it at
+6.53 s — you can watch the chassis rise from 0.350 m to 0.510 m across the step
+line and settle back. That is the one obstacle here with a real-world
+counterpart to check against; the rest (slalom pillars, ramp, half-buried slabs,
+loose rocks) are just there to drive.
 
 ### `rover_drive.agxPy`
 
