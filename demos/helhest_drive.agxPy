@@ -51,7 +51,7 @@ DEFAULT_URDF = "/home/kuceral4/projects/ostrich/examples/assets/helhest.urdf"
 WHEEL_RADIUS = 0.36
 START_POS = agx.Vec3(-6.0, 0.0, WHEEL_RADIUS)
 
-TOP_SPEED = 1.5           # m/s at full throttle
+TOP_SPEED = 2.0           # m/s at full throttle
 STEER_SPEED = 0.40        # m/s of differential at full steer
 MAX_WHEEL_TORQUE = 180.0  # Nm per wheel
 BRAKE_TORQUE = 300.0
