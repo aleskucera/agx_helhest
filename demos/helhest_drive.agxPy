@@ -421,6 +421,9 @@ def buildScene():
     app.setOrbitCamera(node, agx.Vec3(-7.0, -7.0, 4.0), agx.Vec3())
     app.setEnableDebugRenderer(False)
 
+    # Start stepping straight away, rather than waiting for the viewer's 'e'.
+    app.setAutoStepping(True)
+
 
 def main(args):
     app = agxOSG.ExampleApplication()

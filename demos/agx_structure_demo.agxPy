@@ -410,6 +410,9 @@ def buildScene():
     )
     app.setEnableDebugRenderer(False)
 
+    # Start stepping straight away, rather than waiting for the viewer's 'e'.
+    app.setAutoStepping(True)
+
 
 def main(args):
     app = agxOSG.ExampleApplication()
