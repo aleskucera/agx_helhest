@@ -105,8 +105,42 @@ class JuniorSpec:
 
 START_POS = agx.Vec3(-8.0, 0.0, JuniorSpec.WHEEL_RADIUS)
 
-TOP_SPEED = 2.0           # m/s at full throttle
-STEER_SPEED = 0.40        # m/s of differential at full steer
+TOP_SPEED = 3.0           # m/s at full throttle
+# Differential at full steer. A three-wheel skid-steer loses most of its
+# commanded yaw to scrub -- the rear wheel has to slide sideways through every
+# turn -- so the no-slip estimate 2*STEER_SPEED/TRACK is wildly optimistic.
+# Measured in-place yaw rate, at the spec's default friction (front 0.7/rear
+# 0.4), against that estimate:
+#
+#     STEER_SPEED   yaw     no-slip   efficiency
+#         0.4      15 deg/s   63        24%
+#         0.8      41         126       33%
+#         1.1      ~65        173       ~38%
+#         1.6     131         251       52%
+#         2.0     186         314       59%
+#
+# Efficiency climbs with the differential, so raising this is the cheap fix if
+# the robot feels sluggish to turn. The other lever is the rear wheel's
+# friction: dropping it 0.4 -> 0.2 buys about 40% more yaw. That is a
+# calibrated sim-to-real parameter though, so it lives in JuniorSpec at the
+# documented default and is deliberately not tuned for feel here.
+STEER_SPEED = 1.10
+
+# Steering authority retained at TOP_SPEED, as a fraction of the value at rest.
+# See steer_authority(). Yaw is far cheaper when the wheels are already
+# rolling, and the transition is abrupt rather than gradual. Measured turn
+# behaviour at 3.0 m/s against the no-slip yaw estimate:
+#
+#     differential   yaw      ratio   turn radius
+#         0.40      18 deg/s  0.29      9.5 m      sluggish
+#         0.60      51        0.55      3.3 m      grips, turns well
+#         0.70     118        1.07      0.8 m      breaking away
+#         0.80     218        1.73      0.1 m      spun out
+#
+# A ratio above 1.0 means the robot is yawing faster than the wheels command,
+# i.e. the rear wheel has lost lateral grip. 0.60 is the last value that still
+# grips, so scale 1.10 down to about that: 1.10 * 0.55 = 0.605.
+STEER_AUTHORITY_AT_TOP_SPEED = 0.55
 MAX_WHEEL_TORQUE = 250.0  # Nm per wheel - 106 kg needs more than the big helhest
 BRAKE_TORQUE = 400.0
 SPIN_UP = 3.0             # command slew rate, units/s
@@ -257,6 +291,18 @@ class HelhestJunior:
         body.setVelocity(agx.Vec3())
         body.setAngularVelocity(agx.Vec3())
 
+    def steer_authority(self):
+        """Scale the steering differential down as forward speed rises.
+
+        Skid-steer yaw is far more effective when the wheels are already
+        rolling: at STEER_SPEED 0.8 the robot yaws ~41 deg/s standing still but
+        ~200 deg/s at full throttle. Without this, a differential big enough to
+        pivot nicely in place makes the robot spin out at speed. Full authority
+        at rest, falling to STEER_AUTHORITY_AT_TOP_SPEED at TOP_SPEED.
+        """
+        fraction = min(1.0, abs(self.speed()) / TOP_SPEED)
+        return 1.0 - (1.0 - STEER_AUTHORITY_AT_TOP_SPEED) * fraction
+
     def update(self, dt):
         step = SPIN_UP * dt
         self.throttle += max(-step, min(step, self.throttle_cmd - self.throttle))
@@ -268,7 +314,7 @@ class HelhestJunior:
 
         torque = BRAKE_TORQUE if self.braking else MAX_WHEEL_TORQUE
         v = self.throttle * TOP_SPEED
-        w = self.steer * STEER_SPEED
+        w = self.steer * STEER_SPEED * self.steer_authority()
         r = JuniorSpec.WHEEL_RADIUS
 
         # Motor1D drives body2 relative to body1 and the wheel is body2, so
@@ -341,32 +387,72 @@ class JuniorInput(agxSDK.GuiEventListener):
 
 
 class Autopilot(agxSDK.StepEventListener):
-    """Drives the bump line, including the 16 cm step, then a lap."""
+    """Drives the bump line, including the 16 cm step, then a lap.
 
-    SCHEDULE = [
-        (9.0, 1.0, 0.0, "bump line"),
-        (10.6, 1.0, 1.0, "turn left"),
-        (14.0, 1.0, 0.0, "straight"),
-        (15.6, 1.0, 1.0, "turn left"),
-        (19.0, 1.0, 0.0, "straight"),
-        (23.0, 0.0, 1.0, "spin in place"),
-        (26.0, -1.0, 0.0, "reverse"),
-        (28.0, 0.0, 0.0, "brake"),
+    Phases end on a *condition* rather than a fixed duration, so the route is
+    the same shape whatever TOP_SPEED is set to. With fixed durations the path
+    length scaled with speed and the robot drove into the arena wall.
+
+    Each phase is (label, throttle, steer, done(robot, elapsed)). Every phase
+    also gets a hard timeout so a condition that cannot be met cannot hang.
+    """
+
+    PHASE_TIMEOUT = 12.0
+
+    # (label, throttle, steer, done(robot, elapsed, turned))
+    # `turned` is degrees of yaw accumulated since the phase began. Absolute
+    # heading is useless as a target: it wraps at +/-180, and an early version
+    # keyed on `heading() > 85` sailed straight past the wrap and drove the
+    # robot off across the arena.
+    PHASES = [
+        # Straight over all three steps, including the 16 cm one at x = 2.5.
+        ("bump line", 1.0, 0.0, lambda r, e, turned: r.chassis.getPosition().x() > 4.5),
+        ("turn left", 1.0, 1.0, lambda r, e, turned: turned > 90.0),
+        ("straight", 1.0, 0.0, lambda r, e, turned: e > 3.0),
+        ("turn left", 1.0, 1.0, lambda r, e, turned: turned > 90.0),
+        ("straight", 1.0, 0.0, lambda r, e, turned: e > 3.0),
+        ("spin in place", 0.0, 1.0, lambda r, e, turned: turned > 180.0),
+        ("reverse", -1.0, 0.0, lambda r, e, turned: e > 3.0),
     ]
 
     def __init__(self, robot):
         super().__init__(agxSDK.StepEventListener.PRE_STEP)
         self.robot = robot
-        self.label = ""
+        self.index = 0
+        self.phase_start = 0.0
+        self.turned = 0.0
+        self.last_heading = robot.heading()
+        self.label = self.PHASES[0][0]
 
     def pre(self, time):
-        for until, throttle, steer, label in self.SCHEDULE:
-            if time < until:
-                self.robot.command(throttle, steer)
-                self.label = label
-                return
-        self.robot.brake()
-        self.label = "brake"
+        # Accumulate unwrapped yaw so turn targets survive the +/-180 seam.
+        heading = self.robot.heading()
+        delta = heading - self.last_heading
+        while delta < -180.0:
+            delta += 360.0
+        while delta > 180.0:
+            delta -= 360.0
+        self.turned += delta
+        self.last_heading = heading
+
+        if self.index >= len(self.PHASES):
+            self.robot.brake()
+            self.label = "brake"
+            return
+
+        label, throttle, steer, done = self.PHASES[self.index]
+        elapsed = time - self.phase_start
+
+        if done(self.robot, elapsed, abs(self.turned)) or elapsed > self.PHASE_TIMEOUT:
+            self.index += 1
+            self.phase_start = time
+            self.turned = 0.0
+            self.label = (self.PHASES[self.index][0]
+                          if self.index < len(self.PHASES) else "brake")
+            return
+
+        self.label = label
+        self.robot.command(throttle, steer)
 
 
 class Driver(agxSDK.StepEventListener):
@@ -454,7 +540,8 @@ def build_obstacles(sim, ground_mat, root=None):
         pillar = agxCollide.Geometry(agxCollide.Cylinder(0.25, 1.4))
         pillar.setName("pillar")
         pillar.setMaterial(ground_mat)
-        pillar.setPosition(7.0 + i * 2.5, 1.8 if i % 2 == 0 else -1.8, 0.7)
+        # Clear of the autopilot's loop, which stays inside x < 9, y < 11.
+        pillar.setPosition(12.0 + i * 2.5, 1.8 if i % 2 == 0 else -1.8, 0.7)
         pillar.setRotation(upright)
         sim.add(pillar)
         if root is not None:
@@ -483,7 +570,7 @@ def build_obstacles(sim, ground_mat, root=None):
         geom.setName("rock")
         geom.setMaterial(rock_mat)
         rock.add(geom)
-        rock.setPosition(-4.0 + (i % 3) * 0.9, 7.0 + (i // 3) * 0.9, 0.16)
+        rock.setPosition(-4.0 + (i % 3) * 0.9, -6.0 + (i // 3) * 0.9, 0.16)
         sim.add(rock)
         rocks.append(rock)
         if root is not None:

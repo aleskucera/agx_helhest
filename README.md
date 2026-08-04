@@ -81,6 +81,41 @@ The headless run re-derives the spec numbers and prints them:
   wheels       r=0.35 m  5.5 kg each   track 0.73  wheelbase 0.75
 ```
 
+#### Steering
+
+A three-wheel skid-steer loses most of its commanded yaw to scrub — the rear
+wheel has to slide sideways through every turn — so the no-slip estimate
+`2 * STEER_SPEED / TRACK` is wildly optimistic. Measured in-place yaw:
+
+| `STEER_SPEED` | yaw | no-slip | efficiency |
+| --- | --- | --- | --- |
+| 0.4 | 15 °/s | 63 | 24% |
+| 0.8 | 41 | 126 | 33% |
+| **1.1** | **66** | 173 | 38% |
+| 2.0 | 186 | 314 | 59% |
+
+Efficiency *climbs* with the differential, so raising `STEER_SPEED` is the cheap
+fix if it feels sluggish. The other lever is the rear wheel's friction —
+dropping it 0.4 → 0.2 buys about 40% more yaw — but that is a calibrated
+sim-to-real parameter, so it stays at the documented default in `JuniorSpec`
+rather than being tuned for feel.
+
+There is a catch: yaw is far cheaper when the wheels are already rolling, and
+the transition is a cliff, not a slope. At 3.0 m/s:
+
+| differential | yaw | ratio vs no-slip | turn radius | |
+| --- | --- | --- | --- | --- |
+| 0.40 | 18 °/s | 0.29 | 9.5 m | sluggish |
+| 0.60 | 51 | 0.55 | 3.3 m | grips, turns well |
+| 0.70 | 118 | 1.07 | 0.8 m | breaking away |
+| 0.80 | 218 | 1.73 | 0.1 m | spun out |
+
+A ratio above 1.0 means the robot is yawing *faster* than the wheels command —
+the rear wheel has lost lateral grip. So a differential big enough to pivot
+nicely at a standstill will spin the robot out at speed. `steer_authority()`
+scales the differential down with forward speed to sit just below the cliff:
+full 1.10 at rest, 0.605 at top speed.
+
 **The course includes a 16 cm step**, because `robot_parameters.md` records that
 the real Junior has been tested climbing a 16 cm box. The sim clears it at
 6.53 s — you can watch the chassis rise from 0.350 m to 0.510 m across the step
