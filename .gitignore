@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+
+# AGX run artefacts
+*.agxJournal/
+*.aagx
+*.agx
+agxViewer.log
+*.dat
+
+# License material must not be committed
+*.lic
+agx.lfx

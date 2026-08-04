@@ -1,0 +1,525 @@
+"""A drivable four-wheel skid-steer rover in AGX Dynamics.
+
+Each wheel is a Cylinder hung off the chassis by an agx.Hinge whose Motor1D is
+speed-controlled. Steering is differential: the left and right pairs are given
+different wheel speeds and the rover scrubs round. There is no steering joint.
+
+    left_speed  = (throttle - steer) * TOP_SPEED / WHEEL_RADIUS
+    right_speed = (throttle + steer) * TOP_SPEED / WHEEL_RADIUS
+
+Two ways to drive it:
+
+  Interactively, in the viewer -- an agxSDK.GuiEventListener turns key presses
+  into throttle/steer:
+
+      python3 rover_drive.agxPy
+      agxViewer rover_drive.agxPy
+
+        Up / Down     forward / reverse
+        Left / Right  turn
+        Home          reset to start
+
+  Driving is deliberately on the arrow keys only. agxViewer has already claimed
+  most letter keys for itself -- w toggles wireframe, e starts the simulation --
+  so a WASD binding fights the viewer. Arrows, the keypad arrows and Home are
+  free. Releasing every arrow brakes rather than coasting, so there is no
+  separate brake key to find.
+
+  Headless, with a scripted autopilot, which prints an odometry trace:
+
+      python3 rover_drive.agxPy --headless
+      python3 rover_drive.agxPy --headless --duration 30
+"""
+
+import math
+import sys
+
+import agx
+import agxCollide
+import agxSDK
+import agxUtil
+import agxIO
+import agxOSG
+import agxPython
+
+TIME_STEP = 1.0 / 100.0
+
+# --- Rover geometry ---------------------------------------------------------
+CHASSIS_HALF = agx.Vec3(0.45, 0.26, 0.09)
+WHEEL_RADIUS = 0.20
+WHEEL_WIDTH = 0.12
+WHEEL_X = 0.34  # longitudinal offset from chassis centre
+WHEEL_Y = 0.34  # lateral offset
+START_POS = agx.Vec3(-6.0, 0.0, WHEEL_RADIUS)
+
+CHASSIS_DENSITY = 500.0
+WHEEL_DENSITY = 700.0
+
+# --- Drive ------------------------------------------------------------------
+TOP_SPEED = 2.2          # m/s at full throttle
+# Differential at full steer. Yaw rate is roughly 2 * STEER_SPEED / track
+# width, and the track here is 0.68 m, so 0.45 m/s gives about 75 deg/s.
+STEER_SPEED = 0.45
+MAX_WHEEL_TORQUE = 220.0  # Nm per wheel
+BRAKE_TORQUE = 400.0
+SPIN_UP = 4.0            # command slew rate, units/s - keeps inputs from being a step
+
+# (name, longitudinal sign, lateral sign). Positive lateral sign is the left side.
+WHEEL_LAYOUT = (("fl", 1, 1), ("fr", 1, -1), ("rl", -1, 1), ("rr", -1, -1))
+
+
+# ============================================================================
+# The rover
+# ============================================================================
+class Rover:
+    """Chassis + four hinged, motorised wheels."""
+
+    def __init__(self, sim, root=None, position=START_POS):
+        self.sim = sim
+        self.start_position = agx.Vec3(position)
+
+        chassis_mat = agx.Material("chassis")
+        chassis_mat.getBulkMaterial().setDensity(CHASSIS_DENSITY)
+        self.wheel_material = agx.Material("wheel")
+        self.wheel_material.getBulkMaterial().setDensity(WHEEL_DENSITY)
+
+        # --- chassis ---
+        self.chassis = agx.RigidBody("chassis")
+        self.chassis_geometry = agxCollide.Geometry(agxCollide.Box(CHASSIS_HALF))
+        self.chassis_geometry.setName("chassis")
+        self.chassis_geometry.setMaterial(chassis_mat)
+        self.chassis.add(self.chassis_geometry)
+
+        # A small mast, purely so the rover's heading is readable at a glance.
+        mast = agxCollide.Geometry(agxCollide.Box(agx.Vec3(0.05, 0.05, 0.16)))
+        mast.setName("mast")
+        mast.setMaterial(chassis_mat)
+        mast.setLocalPosition(CHASSIS_HALF.x() - 0.10, 0.0, CHASSIS_HALF.z() + 0.16)
+        self.chassis.add(mast)
+
+        self.chassis.setPosition(self.start_position)
+        sim.add(self.chassis)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(self.chassis, root),
+                                   agx.Vec4f(0.85, 0.30, 0.15, 1))
+
+        # --- wheels ---
+        # agxCollide.Cylinder has its axis along Y, which is already the
+        # rover's lateral axis, so the shape needs no extra rotation.
+        self.wheels = []
+        self.hinges = []
+        self.left_hinges = []
+        self.right_hinges = []
+
+        for name, sx, sy in WHEEL_LAYOUT:
+            offset = self._wheel_offset(sx, sy)
+
+            wheel = agx.RigidBody("wheel_" + name)
+            geom = agxCollide.Geometry(agxCollide.Cylinder(WHEEL_RADIUS, WHEEL_WIDTH))
+            geom.setName("wheel_" + name)
+            geom.setMaterial(self.wheel_material)
+            wheel.add(geom)
+            wheel.setPosition(self.start_position + offset)
+            sim.add(wheel)
+            agxUtil.setEnableCollisions(wheel, self.chassis, False)
+
+            if root is not None:
+                agxOSG.setDiffuseColor(agxOSG.createVisual(wheel, root),
+                                       agx.Vec4f(0.15, 0.15, 0.18, 1))
+
+            hf = agx.HingeFrame()
+            hf.setCenter(self.start_position + offset)
+            hf.setAxis(agx.Vec3(0, 1, 0))
+            hinge = agx.Hinge(hf, self.chassis, wheel)
+            hinge.setName("axle_" + name)
+            hinge.getMotor1D().setEnable(True)
+            hinge.getMotor1D().setSpeed(0.0)
+            hinge.getMotor1D().setForceRange(-MAX_WHEEL_TORQUE, MAX_WHEEL_TORQUE)
+            hinge.setEnableComputeForces(True)
+            sim.add(hinge)
+
+            self.wheels.append(wheel)
+            self.hinges.append(hinge)
+            (self.left_hinges if sy > 0 else self.right_hinges).append(hinge)
+
+        # Commanded and actual (slew-limited) drive inputs, both in [-1, 1].
+        self.throttle_cmd = 0.0
+        self.steer_cmd = 0.0
+        self.throttle = 0.0
+        self.steer = 0.0
+        self.braking = False
+
+    # -- commands ----------------------------------------------------------
+    def command(self, throttle, steer):
+        self.throttle_cmd = max(-1.0, min(1.0, throttle))
+        self.steer_cmd = max(-1.0, min(1.0, steer))
+        self.braking = False
+
+    def brake(self):
+        self.throttle_cmd = 0.0
+        self.steer_cmd = 0.0
+        self.braking = True
+
+    def reset(self):
+        """Teleport the whole rover back to its start pose.
+
+        Every wheel is replaced at its own layout offset, not just the chassis,
+        so the hinges are not left violated for the solver to tear back.
+        """
+        self.command(0.0, 0.0)
+        self.throttle = 0.0
+        self.steer = 0.0
+
+        self._place(self.chassis, self.start_position)
+        for wheel, (_, sx, sy) in zip(self.wheels, WHEEL_LAYOUT):
+            self._place(wheel, self.start_position + self._wheel_offset(sx, sy))
+
+    @staticmethod
+    def _wheel_offset(sx, sy):
+        return agx.Vec3(sx * WHEEL_X, sy * WHEEL_Y, 0.0)
+
+    @staticmethod
+    def _place(body, position):
+        transform = agx.AffineMatrix4x4()
+        transform.setTranslate(position)
+        body.setTransform(transform)
+        body.setVelocity(agx.Vec3())
+        body.setAngularVelocity(agx.Vec3())
+
+    def update(self, dt):
+        """Slew the actual inputs towards the commanded ones, then drive."""
+        step = SPIN_UP * dt
+        self.throttle += max(-step, min(step, self.throttle_cmd - self.throttle))
+        self.steer += max(-step, min(step, self.steer_cmd - self.steer))
+
+        if self.braking:
+            self.throttle = 0.0
+            self.steer = 0.0
+
+        torque = BRAKE_TORQUE if self.braking else MAX_WHEEL_TORQUE
+        # Motor1D drives body2 relative to body1, and the wheel is body2, so a
+        # positive motor speed rolls the rover backwards. Negate to make
+        # positive throttle mean forwards.
+        left = -(self.throttle * TOP_SPEED - self.steer * STEER_SPEED) / WHEEL_RADIUS
+        right = -(self.throttle * TOP_SPEED + self.steer * STEER_SPEED) / WHEEL_RADIUS
+
+        for hinge in self.left_hinges:
+            hinge.getMotor1D().setSpeed(left)
+            hinge.getMotor1D().setForceRange(-torque, torque)
+        for hinge in self.right_hinges:
+            hinge.getMotor1D().setSpeed(right)
+            hinge.getMotor1D().setForceRange(-torque, torque)
+
+    # -- state -------------------------------------------------------------
+    def heading(self):
+        """Yaw in degrees, measured from +X."""
+        fwd = self.chassis.getFrame().transformVectorToWorld(agx.Vec3(1, 0, 0))
+        return math.degrees(math.atan2(fwd.y(), fwd.x()))
+
+    def speed(self):
+        """Signed forward speed in m/s."""
+        fwd = self.chassis.getFrame().transformVectorToWorld(agx.Vec3(1, 0, 0))
+        v = self.chassis.getVelocity()
+        return v.x() * fwd.x() + v.y() * fwd.y()
+
+    def wheel_torque(self):
+        return sum(abs(h.getMotor1D().getCurrentForce()) for h in self.hinges)
+
+
+# ============================================================================
+# Input
+# ============================================================================
+class RoverInput(agxSDK.GuiEventListener):
+    """Arrow keys -> throttle/steer. Holding a key keeps the command applied.
+
+    Arrows only, on purpose: agxViewer owns most letter keys (w is wireframe,
+    e starts the simulation), so a WASD binding would fight it. Let go of every
+    arrow and the rover brakes, which is why there is no brake key.
+    """
+
+    _G = agxSDK.GuiEventListener
+    DRIVE_KEYS = {
+        _G.KEY_Up: "fwd", _G.KEY_KP_Up: "fwd",
+        _G.KEY_Down: "rev", _G.KEY_KP_Down: "rev",
+        _G.KEY_Left: "left", _G.KEY_KP_Left: "left",
+        _G.KEY_Right: "right", _G.KEY_KP_Right: "right",
+    }
+    RESET_KEY = _G.KEY_Home
+
+    def __init__(self, rover, app=None):
+        super().__init__(agxSDK.GuiEventListener.KEYBOARD)
+        self.rover = rover
+        self.app = app
+        self.held = set()
+
+    def keyboard(self, key, x, y, alt, keydown):
+        if key == self.RESET_KEY:
+            if keydown:
+                self.held.clear()
+                self.rover.reset()
+            return True
+
+        action = self.DRIVE_KEYS.get(key)
+        if action is None:
+            return False  # not ours - let the viewer have it
+
+        if keydown:
+            self.held.add(action)
+        else:
+            self.held.discard(action)
+        self._apply()
+        return True
+
+    def _apply(self):
+        if not self.held:
+            self.rover.brake()
+            return
+        throttle = ("fwd" in self.held) - ("rev" in self.held)
+        steer = ("left" in self.held) - ("right" in self.held)
+        self.rover.command(float(throttle), float(steer))
+
+
+class Autopilot(agxSDK.StepEventListener):
+    """Replays a fixed command schedule so the rover can be driven headless."""
+
+    # (until_time, throttle, steer, label)
+    # Roughly a square lap, then a stationary pirouette and a reverse.
+    SCHEDULE = [
+        (4.0, 1.0, 0.0, "accelerate"),
+        (5.4, 1.0, 1.0, "turn left"),
+        (8.4, 1.0, 0.0, "straight"),
+        (9.8, 1.0, 1.0, "turn left"),
+        (12.8, 1.0, 0.0, "straight"),
+        (14.2, 1.0, 1.0, "turn left"),
+        (17.2, 1.0, 0.0, "straight"),
+        (20.2, 0.0, 1.0, "spin in place"),
+        (22.2, -1.0, 0.0, "reverse"),
+        (24.0, 0.0, 0.0, "brake"),
+    ]
+
+    def __init__(self, rover):
+        super().__init__(agxSDK.StepEventListener.PRE_STEP)
+        self.rover = rover
+        self.label = ""
+
+    def pre(self, time):
+        for until, throttle, steer, label in self.SCHEDULE:
+            if time < until:
+                self.rover.command(throttle, steer)
+                self.label = label
+                return
+        self.rover.brake()
+        self.label = "brake"
+
+
+class Driver(agxSDK.StepEventListener):
+    """Pushes the rover's slew-limited commands into the motors each step."""
+
+    def __init__(self, rover, autopilot=None, app=None):
+        super().__init__(agxSDK.StepEventListener.PRE_STEP)
+        self.rover = rover
+        self.autopilot = autopilot
+        self.app = app
+
+    def pre(self, time):
+        self.rover.update(self.getSimulation().getTimeStep())
+
+        if self.app is not None:
+            r = self.rover
+            p = r.chassis.getPosition()
+            d = self.app.getSceneDecorator()
+            d.setText(0, "Arrows drive (release to brake)   Home resets")
+            d.setText(1, "throttle %+0.2f   steer %+0.2f%s"
+                      % (r.throttle, r.steer, "   [BRAKE]" if r.braking else ""))
+            d.setText(2, "pos [%6.2f %6.2f]   heading %+7.1f deg   speed %+5.2f m/s"
+                      % (p.x(), p.y(), r.heading(), r.speed()))
+            d.setText(3, "total wheel torque %6.1f Nm" % r.wheel_torque())
+
+
+# ============================================================================
+# Course
+# ============================================================================
+def build_course(sim, root=None):
+    """Ground, a couple of ramps, a slalom and some loose crates to shove."""
+
+    ground_mat = agx.Material("ground")
+    crate_mat = agx.Material("crate")
+    crate_mat.getBulkMaterial().setDensity(300.0)
+
+    extent = 25.0
+    ground = agxCollide.Geometry(agxCollide.Box(agx.Vec3(extent, extent, 0.1)))
+    ground.setName("ground")
+    ground.setPosition(0, 0, -0.1)
+    ground.setMaterial(ground_mat)
+    sim.add(ground)
+    if root is not None:
+        agxOSG.setDiffuseColor(agxOSG.createVisual(ground, root), agx.Vec4f(0.32, 0.34, 0.30, 1))
+
+    # Perimeter kerb, so an enthusiastic driver cannot leave the world.
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        half = agx.Vec3(0.2, extent, 0.4) if dx else agx.Vec3(extent, 0.2, 0.4)
+        kerb = agxCollide.Geometry(agxCollide.Box(half))
+        kerb.setName("kerb")
+        kerb.setMaterial(ground_mat)
+        kerb.setPosition(dx * extent, dy * extent, 0.4)
+        sim.add(kerb)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(kerb, root), agx.Vec4f(0.40, 0.40, 0.42, 1))
+
+    # Two shallow ramps to climb.
+    for x, tilt in ((6.0, 0.16), (11.0, -0.16)):
+        ramp = agxCollide.Geometry(agxCollide.Box(agx.Vec3(2.4, 2.0, 0.08)))
+        ramp.setName("ramp")
+        ramp.setMaterial(ground_mat)
+        ramp.setPosition(x, 0.0, 2.4 * math.tan(abs(tilt)) * 0.5)
+        ramp.setRotation(agx.Quat(tilt, agx.Vec3(0, 1, 0)))
+        sim.add(ramp)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(ramp, root), agx.Vec4f(0.45, 0.45, 0.50, 1))
+
+    # Slalom pillars.
+    for i in range(5):
+        pillar = agxCollide.Geometry(agxCollide.Cylinder(0.18, 1.2))
+        pillar.setName("pillar")
+        pillar.setMaterial(ground_mat)
+        pillar.setPosition(-2.0 + i * 2.0, 1.4 if i % 2 == 0 else -1.4, 0.6)
+        # Cylinders are Y-axis by default; stand this one up.
+        pillar.setRotation(agx.Quat(math.pi * 0.5, agx.Vec3(1, 0, 0)))
+        sim.add(pillar)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(pillar, root), agx.Vec4f(0.20, 0.45, 0.70, 1))
+
+    # Loose crates - light enough for the rover to shove around.
+    crates = []
+    for i in range(6):
+        crate = agx.RigidBody("crate_%d" % i)
+        geom = agxCollide.Geometry(agxCollide.Box(agx.Vec3(0.22, 0.22, 0.22)))
+        geom.setName("crate")
+        geom.setMaterial(crate_mat)
+        crate.add(geom)
+        crate.setPosition(-1.0 + (i % 3) * 0.6, -5.0 + (i // 3) * 0.6, 0.22)
+        sim.add(crate)
+        crates.append(crate)
+        if root is not None:
+            agxOSG.setDiffuseColor(agxOSG.createVisual(crate, root), agx.Vec4f(0.80, 0.65, 0.20, 1))
+
+    return {"ground_material": ground_mat, "crate_material": crate_mat, "crates": crates}
+
+
+def build_scene(sim, root=None, app=None, autopilot=False):
+    sim.setTimeStep(TIME_STEP)
+    sim.setUniformGravity(agx.Vec3(0, 0, -9.81))
+
+    course = build_course(sim, root)
+    rover = Rover(sim, root)
+
+    # Tyre grip is what makes skid steering work at all - too little and the
+    # rover spins its wheels, too much and it will not scrub round.
+    mm = sim.getMaterialManager()
+    cm = mm.getOrCreateContactMaterial(rover.wheel_material, course["ground_material"])
+    cm.setFrictionCoefficient(0.85)
+    cm.setRestitution(0.0)
+    cm.setYoungsModulus(1e9)
+
+    cm = mm.getOrCreateContactMaterial(course["crate_material"], course["ground_material"])
+    cm.setFrictionCoefficient(0.45)
+    cm.setRestitution(0.0)
+
+    pilot = None
+    if autopilot:
+        pilot = Autopilot(rover)
+        sim.add(pilot)
+
+    sim.add(Driver(rover, pilot, app))
+
+    if app is not None:
+        sim.add(RoverInput(rover, app))
+
+    return {"rover": rover, "autopilot": pilot, "course": course}
+
+
+# ============================================================================
+# Headless entry point
+# ============================================================================
+def run_headless(duration):
+    sim = agxSDK.Simulation()
+    h = build_scene(sim, root=None, app=None, autopilot=True)
+    rover, pilot = h["rover"], h["autopilot"]
+
+    mass = rover.chassis.getMassProperties().getMass() + sum(
+        w.getMassProperties().getMass() for w in rover.wheels)
+
+    print("Skid-steer rover - headless autopilot")
+    print("  timestep     %.4f s" % sim.getTimeStep())
+    print("  rover mass   %.1f kg  (chassis %.1f + 4 wheels)"
+          % (mass, rover.chassis.getMassProperties().getMass()))
+    print("  top speed    %.1f m/s   max torque %.0f Nm/wheel" % (TOP_SPEED, MAX_WHEEL_TORQUE))
+    print()
+    print("    time   manoeuvre        x       y   heading    speed   torque")
+    print("    " + "-" * 62)
+
+    next_print = 0.0
+    path = 0.0
+    prev = agx.Vec3(rover.chassis.getPosition())
+
+    while sim.getTimeStamp() < duration:
+        sim.stepForward()
+        p = rover.chassis.getPosition()
+        path += math.hypot(p.x() - prev.x(), p.y() - prev.y())
+        prev = agx.Vec3(p)
+
+        t = sim.getTimeStamp()
+        if t >= next_print:
+            next_print += 1.0
+            print("  %6.2f   %-14s %6.2f  %6.2f  %+7.1f   %+6.2f   %6.1f"
+                  % (t, pilot.label, p.x(), p.y(), rover.heading(), rover.speed(),
+                     rover.wheel_torque()))
+
+    p = rover.chassis.getPosition()
+    print()
+    print("Summary")
+    print("  final position       [%.2f, %.2f, %.2f]" % (p.x(), p.y(), p.z()))
+    print("  final heading        %+.1f deg" % rover.heading())
+    print("  distance travelled   %.2f m" % path)
+    print("  still upright        %s" % ("yes" if p.z() > 0.10 else "NO - rolled over"))
+
+
+# ============================================================================
+# Graphics entry points
+# ============================================================================
+def buildScene():
+    ctx = agxPython.getContext()
+    sim = ctx.environment.getSimulation()
+    app = ctx.environment.getApplication()
+    root = ctx.environment.getSceneRoot()
+
+    h = build_scene(sim, root, app, autopilot=False)
+
+    # Chase camera locked to the chassis.
+    node = agxOSG.findGeometryNode(h["rover"].chassis_geometry, root)
+    app.setOrbitCamera(node, agx.Vec3(-6.0, -6.0, 3.5), agx.Vec3())
+    app.setEnableDebugRenderer(False)
+
+
+def main(args):
+    app = agxOSG.ExampleApplication()
+    parser = agxIO.ArgumentParser([sys.executable] + args)
+    app.addScene(parser.getArgumentName(1), "buildScene", ord("1"), True)
+    if app.init(parser):
+        app.run()
+    else:
+        print("Failed to initialize ExampleApplication (no display?). "
+              "Try: python3 rover_drive.agxPy --headless")
+
+
+if agxPython.getContext() is None:
+    init = agx.AutoInit()
+
+    argv = sys.argv[1:]
+    if "--headless" in argv:
+        duration = 25.0
+        if "--duration" in argv:
+            duration = float(argv[argv.index("--duration") + 1])
+        run_headless(duration)
+    else:
+        main(sys.argv)
