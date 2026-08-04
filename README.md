@@ -11,9 +11,9 @@ testable without a display — it is how each scene below was verified.
 ## Running
 
 ```sh
-./run.sh                          # list the demos
-./run.sh rover_drive              # viewer
-./run.sh rover_drive --headless   # scripted, prints odometry
+./run.sh                           # list the demos
+./run.sh helhest_drive             # viewer
+./run.sh helhest_drive --headless  # scripted, prints odometry
 ./run.sh agx_structure_demo --headless --duration 40
 ```
 
@@ -31,6 +31,52 @@ python3 demos/rover_drive.agxPy --headless
 `buildScene()` entry point the viewer looks for.
 
 ## Demos
+
+### `helhest_drive.agxPy`
+
+The real robot, loaded straight from `helhest.urdf` via `agxModel.UrdfReader` —
+no hand-built approximation. Link masses, inertia tensors and joint frames come
+from `helhest_description`, so the twin tracks the robot if the xacro is
+regenerated. Same arrow-key controls as `rover_drive` below.
+
+```sh
+./run.sh helhest_drive --headless
+./run.sh helhest_drive --urdf /path/to/other.urdf     # or $HELHEST_URDF
+```
+
+The URDF is read from `~/projects/ostrich/examples/assets/helhest.urdf` by
+default. It is deliberately *not* copied into this repo — the description
+package is the source of truth, and a copy would drift.
+
+What the URDF says, confirmed on load: 13 links, 66.0 kg total, wheels 0.36 m in
+radius, track 0.72 m, rear wheel 0.697 m behind the axle.
+
+helhest has **three driven wheels, not four** — left, right, and one at the back
+on the centre line, all `continuous` about Y, all with velocity command
+interfaces in `ros2_control`. There is no steering joint anywhere, so turning is
+pure skid and the rear wheel scrubs sideways through every turn. The rear wheel
+gets no differential:
+
+```python
+left  = (throttle * TOP_SPEED - steer * STEER_SPEED) / WHEEL_RADIUS
+right = (throttle * TOP_SPEED + steer * STEER_SPEED) / WHEEL_RADIUS
+rear  = (throttle * TOP_SPEED) / WHEEL_RADIUS
+```
+
+Two things worth knowing if you extend this:
+
+- **No sign flip on the motor speeds**, unlike `rover_drive`. `UrdfReader`
+  orders the hinge's two bodies opposite to a hand-built
+  `agx.Hinge(frame, parent, child)`, so positive motor speed already drives
+  forwards. Both signs were established from the headless trace, not assumed.
+- **`Assembly.setPosition()` does not reposition links already in the
+  simulation.** It moves the assembly frame only. `reset()` therefore captures
+  each link's pose relative to `base_link` at load and restores from that, so
+  no joint is left violated.
+
+`--headless` drives a lap and prints odometry. Ride height is the useful check:
+it holds 0.360 m, exactly the nominal wheel radius, so the robot is neither
+sinking nor bouncing.
 
 ### `rover_drive.agxPy`
 
